@@ -298,7 +298,7 @@ fun BackupAndAuditScreen(
         item { Spacer(Modifier.height(4.dp)) }
         item {
             Text(AppLabels.backupRestore(lang), style = MaterialTheme.typography.headlineMedium, color = NavyDeep)
-            Text("Admin-only cloud database export and immutable audit trail.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Admin-only local database export and audit trail (stored on this device).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         item {
             Card(
@@ -309,7 +309,7 @@ fun BackupAndAuditScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Outlined.CloudDone, contentDescription = null, tint = StatusSuccess)
-                        Text("Secure Cloud Database Active", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                        Text("Offline Local Database Active", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
                     }
                     Text("Current records: $summary", style = MaterialTheme.typography.bodySmall)
                     Button(
@@ -319,10 +319,10 @@ fun BackupAndAuditScreen(
                     ) {
                         Icon(Icons.Outlined.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Export Secure JSON Backup")
+                        Text("Export Local JSON Backup")
                     }
                     Text(
-                        "Note: For full cloud point-in-time automated backups and disaster recovery restores, enable Scheduled Backups in Firebase Console > Firestore > Backups.",
+                        "Note: All data is saved locally inside this phone in offline mode. Export JSON backups regularly to keep a safe copy.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

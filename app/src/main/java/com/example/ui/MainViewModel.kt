@@ -25,7 +25,6 @@ import com.example.data.StaffMember
 import com.example.data.UiState
 import com.example.data.VerificationStatus
 import com.example.data.friendlyErrorMessage
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -43,6 +42,7 @@ import kotlinx.coroutines.launch
 sealed interface SessionState {
     data object Checking : SessionState
     data object NeedsSetup : SessionState
+    data object NeedsLogin : SessionState
     data class Unauthorized(val email: String, val reason: String) : SessionState
     data class PinLocked(val staff: StaffMember) : SessionState
     data class Ready(val staff: StaffMember) : SessionState
@@ -53,12 +53,18 @@ sealed interface SessionState {
 class MainViewModel(
     val coreRepo: SeagullRepository,
     val opsRepo: SeagullOperationsRepository,
-    val currentUserId: String,
-    val currentUserEmail: String
+    private val getSavedStaffId: () -> String?,
+    private val setSavedStaffId: (String?) -> Unit
 ) : ViewModel() {
 
     private val _sessionState = MutableStateFlow<SessionState>(SessionState.Checking)
     val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
+
+    private val _authErrorMessage = MutableStateFlow<String?>(null)
+    val authErrorMessage: StateFlow<String?> = _authErrorMessage.asStateFlow()
+
+    val currentUserId: String get() = _activeStaff.value?.authUid.orEmpty()
+    val currentUserEmail: String get() = _activeStaff.value?.googleEmail.orEmpty()
 
     private val _activeStaff = MutableStateFlow<StaffMember?>(null)
     val activeStaff: StateFlow<StaffMember?> = _activeStaff.asStateFlow()
@@ -93,6 +99,7 @@ class MainViewModel(
 
     fun refreshSession() {
         viewModelScope.launch {
+            _authErrorMessage.value = null
             _sessionState.value = SessionState.Checking
             val cfgRes = coreRepo.getCompanyConfigOnce()
             if (cfgRes.isFailure) {
@@ -103,6 +110,7 @@ class MainViewModel(
             val cfg = cfgRes.getOrNull()
             _companyConfig.value = cfg
             if (cfg == null || !cfg.setupCompleted) {
+                _activeStaff.value = null
                 _sessionState.value = SessionState.NeedsSetup
                 return@launch
             }
@@ -112,34 +120,55 @@ class MainViewModel(
                 else -> AppLang.BOTH
             }
 
-            val staffRes = coreRepo.resolveAndClaimCurrentStaff()
-            if (staffRes.isFailure) {
-                val err = staffRes.exceptionOrNull()!!
-                _sessionState.value = SessionState.Error(friendlyErrorMessage(err))
+            val savedId = getSavedStaffId()
+            if (savedId.isNullOrBlank()) {
+                _activeStaff.value = null
+                _sessionState.value = SessionState.NeedsLogin
                 return@launch
             }
+
+            val staffRes = coreRepo.getStaffById(savedId)
             val staff = staffRes.getOrNull()
-            when {
-                staff == null -> {
-                    _activeStaff.value = null
-                    _sessionState.value = SessionState.Unauthorized(
-                        email = currentUserEmail,
-                        reason = "This Google account is not yet registered by the Seagull Finance Admin."
-                    )
-                }
-                !staff.active -> {
-                    _activeStaff.value = null
-                    _sessionState.value = SessionState.Unauthorized(
-                        email = currentUserEmail,
-                        reason = "Your staff account has been deactivated. Contact Admin."
-                    )
-                }
-                else -> {
-                    _activeStaff.value = staff
-                    _sessionState.value = SessionState.Ready(staff)
-                }
+            if (staff == null) {
+                setSavedStaffId(null)
+                _activeStaff.value = null
+                _sessionState.value = SessionState.NeedsLogin
+            } else if (!staff.active) {
+                _activeStaff.value = null
+                _sessionState.value = SessionState.Unauthorized(
+                    email = staff.username,
+                    reason = "Your staff account has been deactivated. Contact Admin."
+                )
+            } else {
+                coreRepo.setSession(staff)
+                _activeStaff.value = staff
+                _sessionState.value = SessionState.Ready(staff)
             }
         }
+    }
+
+    fun signIn(username: String, password: String) {
+        viewModelScope.launch {
+            _authErrorMessage.value = null
+            _isBusy.value = true
+            val res = coreRepo.authenticateLocalUser(username, password)
+            _isBusy.value = false
+            res.onSuccess { staff ->
+                setSavedStaffId(staff.id)
+                _activeStaff.value = staff
+                _sessionState.value = SessionState.Ready(staff)
+            }.onFailure { err ->
+                _authErrorMessage.value = friendlyErrorMessage(err)
+            }
+        }
+    }
+
+    fun signOut() {
+        setSavedStaffId(null)
+        coreRepo.setSession(null)
+        _activeStaff.value = null
+        _authErrorMessage.value = null
+        _sessionState.value = SessionState.NeedsLogin
     }
 
     fun lockWithPin() {
@@ -164,11 +193,8 @@ class MainViewModel(
     private fun <T> Flow<T>.toUiState(defaultMessage: String): StateFlow<UiState<T>> =
         this.map<T, UiState<T>> { UiState.Success(it) }
             .catch { error ->
-                val fsError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (fsError == null && error is CancellationException) throw error
-                emit(UiState.Error(fsError?.let { friendlyErrorMessage(it) } ?: error.message ?: defaultMessage))
+                if (error is CancellationException) throw error
+                emit(UiState.Error(error.message ?: defaultMessage))
             }
             .stateIn(
                 scope = viewModelScope,
@@ -262,23 +288,26 @@ class MainViewModel(
         accounts: List<SeagullRepository.SetupStaffInput>
     ) {
         viewModelScope.launch {
+            _authErrorMessage.value = null
             _isBusy.value = true
             val res = coreRepo.completeFirstTimeSetup(companyName, publicName, contactPhone, preferredLanguage, accounts)
             _isBusy.value = false
             res.onSuccess { owner ->
+                setSavedStaffId(owner.id)
                 _activeStaff.value = owner
                 _companyConfig.value = CompanyConfig(
                     companyName = companyName,
                     publicName = publicName,
                     contactPhone = contactPhone,
-                    ownerUid = currentUserId,
-                    ownerEmail = currentUserEmail,
+                    ownerUid = owner.authUid,
+                    ownerEmail = owner.googleEmail,
                     setupCompleted = true,
                     preferredLanguage = preferredLanguage
                 )
                 _sessionState.value = SessionState.Ready(owner)
-                showMessage("Company setup completed successfully!")
+                showMessage("Offline company setup completed!")
             }.onFailure {
+                _authErrorMessage.value = friendlyErrorMessage(it)
                 showMessage(friendlyErrorMessage(it))
             }
         }

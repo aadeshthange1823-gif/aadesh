@@ -65,21 +65,20 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.R
 import com.example.data.AppLabels
 import com.example.data.DateFormatUtils
+import com.example.data.LocalSessionPrefs
 import com.example.data.MarketingVisit
+import com.example.data.SeagullLocalDatabase
 import com.example.data.SeagullOperationsRepository
 import com.example.data.SeagullRepository
 import com.example.data.StaffMember
 import com.example.data.UiState
-import com.example.data.signOutGoogle
 import com.example.ui.components.CompanyLogoBadge
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.LoadingPanel
@@ -103,113 +102,30 @@ import com.example.ui.screens.UnauthorizedScreen
 import com.example.ui.theme.GoldBright
 import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.PureWhite
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Surface
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.text.style.TextAlign
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 
 @Composable
 fun SeagullAppRoot() {
-    val context = LocalContext.current
-    val firebaseReady = remember(context) {
-        try {
-            FirebaseApp.getApps(context).isNotEmpty() || FirebaseApp.initializeApp(context) != null
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    if (!firebaseReady) {
-        FirebaseConfigMissingScreen()
-        return
-    }
-
-    val auth = remember { Firebase.auth }
-    var currentUser by remember { mutableStateOf(auth.currentUser) }
-    androidx.compose.runtime.DisposableEffect(auth) {
-        val listener = FirebaseAuth.AuthStateListener { a -> currentUser = a.currentUser }
-        auth.addAuthStateListener(listener)
-        onDispose { auth.removeAuthStateListener(listener) }
-    }
-
-    val user = currentUser
-    if (user == null) {
-        LoginScreen(onAuthSuccess = { currentUser = auth.currentUser })
-    } else {
-        androidx.compose.runtime.key(user.uid) {
-            val vm: MainViewModel = viewModel(
-                key = user.uid,
-                factory = viewModelFactory {
-                    initializer {
-                        val app = checkNotNull(this[APPLICATION_KEY])
-                        val dbId = app.getString(R.string.firestore_database_id)
-                        val db = FirebaseFirestore.getInstance(dbId)
-                        val core = SeagullRepository(db)
-                        val ops = SeagullOperationsRepository(core)
-                        MainViewModel(
-                            coreRepo = core,
-                            opsRepo = ops,
-                            currentUserId = user.uid,
-                            currentUserEmail = user.email.orEmpty()
-                        )
-                    }
-                }
-            )
-            AuthenticatedAppShell(vm = vm)
-        }
-    }
-}
-
-@Composable
-private fun FirebaseConfigMissingScreen() {
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = NavyDeep
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Card(
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = PureWhite)
-            ) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CompanyLogoBadge(size = 72.dp)
-                    Text(
-                        text = "SEAGULL FINANCE",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = NavyDeep,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(
-                        text = "Firebase Config Missing (google-services.json)",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = NavyDeep,
-                        textAlign = TextAlign.Center
-                    )
-                    Text(
-                        text = "This APK was built without app/google-services.json. Add your project's google-services.json into the app/ folder on GitHub and rebuild to enable Google Sign-In and cloud database sync.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
+    val vm: MainViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY])
+                val dao = SeagullLocalDatabase.getInstance(app).recordDao()
+                val core = SeagullRepository(
+                    dao = dao,
+                    currentUserIdProvider = { LocalSessionPrefs.getActiveStaffId(app) }
+                )
+                val ops = SeagullOperationsRepository(core)
+                MainViewModel(
+                    coreRepo = core,
+                    opsRepo = ops,
+                    getSavedStaffId = { LocalSessionPrefs.getActiveStaffId(app) },
+                    setSavedStaffId = { LocalSessionPrefs.setActiveStaffId(app, it) }
+                )
             }
         }
-    }
+    )
+    AuthenticatedAppShell(vm = vm)
 }
 
 private data class NavItem(val route: String, val label: String, val icon: ImageVector, val adminOnly: Boolean = false)
@@ -217,11 +133,8 @@ private data class NavItem(val route: String, val label: String, val icon: Image
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AuthenticatedAppShell(vm: MainViewModel) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-
     val sessionState by vm.sessionState.collectAsStateWithLifecycle()
+    val authError by vm.authErrorMessage.collectAsStateWithLifecycle()
     val isBusy by vm.isBusy.collectAsStateWithLifecycle()
     val snackbarMsg by vm.snackbarMessage.collectAsStateWithLifecycle()
     val lang by vm.appLang.collectAsStateWithLifecycle()
@@ -235,20 +148,22 @@ private fun AuthenticatedAppShell(vm: MainViewModel) {
         }
     }
 
-    val performSignOut: () -> Unit = {
-        signOutGoogle(credentialManager, scope)
-    }
+    val performSignOut: () -> Unit = { vm.signOut() }
 
     when (val state = sessionState) {
-        is SessionState.Checking -> LoadingPanel("Verifying Seagull Finance account...")
+        is SessionState.Checking -> LoadingPanel("Opening Seagull Finance (Offline)...")
         is SessionState.Error -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             ErrorBanner(message = state.message, onRetry = { vm.refreshSession() })
         }
         is SessionState.NeedsSetup -> FirstTimeSetupScreen(
-            signedInEmail = vm.currentUserEmail,
             isBusy = isBusy,
-            onSubmit = { name, pub, phone, l, accounts -> vm.completeSetup(name, pub, phone, l, accounts) },
-            onSignOut = performSignOut
+            errorMessage = authError,
+            onSubmit = { name, pub, phone, l, accounts -> vm.completeSetup(name, pub, phone, l, accounts) }
+        )
+        is SessionState.NeedsLogin -> LoginScreen(
+            isBusy = isBusy,
+            errorMessage = authError,
+            onSignIn = { u, p -> vm.signIn(u, p) }
         )
         is SessionState.Unauthorized -> UnauthorizedScreen(
             email = state.email,

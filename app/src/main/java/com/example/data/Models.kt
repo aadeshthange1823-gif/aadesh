@@ -1,10 +1,19 @@
 package com.example.data
 
 import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
+
+/**
+ * Lightweight local timestamp matching the seconds/nanoseconds shape used across UI screens.
+ */
+@Keep
+data class AppTimestamp(
+    val seconds: Long = System.currentTimeMillis() / 1000L,
+    val nanoseconds: Int = 0
+) {
+    companion object {
+        fun now(): AppTimestamp = AppTimestamp(System.currentTimeMillis() / 1000L, 0)
+    }
+}
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -73,9 +82,8 @@ enum class VerificationStatus(val label: String, val labelMr: String) {
 }
 
 @Keep
-@IgnoreExtraProperties
 data class CompanyConfig(
-    @DocumentId val id: String = "",
+    val id: String = "main",
     val companyName: String = "SEAGULL ENTERPRISES PRIVATE FINANCE",
     val publicName: String = "SANTOSH . S. HARCHANDE",
     val contactPhone: String = "9867365562",
@@ -83,15 +91,14 @@ data class CompanyConfig(
     val ownerEmail: String = "",
     val setupCompleted: Boolean = false,
     val preferredLanguage: String = "BOTH",
-    val lastBackupAt: Timestamp? = null,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val lastBackupAt: AppTimestamp? = null,
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class StaffMember(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val username: String = "",
     val fullName: String = "",
     val role: String = StaffRole.EMPLOYEE.name,
@@ -107,16 +114,15 @@ data class StaffMember(
     val passwordHash: String = "",
     val passwordSalt: String = "",
     val createdByUid: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 ) {
     val staffRole: StaffRole get() = StaffRole.fromRaw(role)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class Customer(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val fullName: String = "",
     val mobile: String = "",
     val address: String = "",
@@ -127,16 +133,15 @@ data class Customer(
     val assignedEmployeeUid: String = "",
     val createdByUid: String = "",
     val createdByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 ) {
     val category: FinanceCategory get() = FinanceCategory.fromRaw(financeCategory)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class Enquiry(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val customerName: String = "",
     val mobile: String = "",
     val serviceRequired: String = FinanceCategory.PRIVATE_FINANCE.name,
@@ -148,29 +153,27 @@ data class Enquiry(
     val status: String = EnquiryStatus.NEW.name,
     val createdByUid: String = "",
     val createdByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 ) {
     val category: FinanceCategory get() = FinanceCategory.fromRaw(serviceRequired)
     val enquiryStatus: EnquiryStatus get() = EnquiryStatus.fromRaw(status)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class AgreementDraft(
-    @DocumentId val id: String = "",
+    val id: String = "master",
     val title: String = "Master Security Agreement Draft",
     val bodyText: String = "",
     val updatedByUid: String = "",
     val updatedByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class AgreementRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val agreementNumber: String = "",
     val customerId: String = "",
     val customerName: String = "",
@@ -181,16 +184,15 @@ data class AgreementRecord(
     val renderedContent: String = "",
     val createdByUid: String = "",
     val createdByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 ) {
     val category: FinanceCategory get() = FinanceCategory.fromRaw(financeCategory)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class AttendanceRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val employeeUid: String = "",
     val employeeStaffId: String = "",
     val employeeName: String = "",
@@ -205,14 +207,13 @@ data class AttendanceRecord(
     val workingDurationMinutes: Long = 0L,
     val correctionReason: String = "",
     val correctedByUid: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class MarketingVisit(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val employeeUid: String = "",
     val employeeStaffId: String = "",
     val employeeName: String = "",
@@ -231,14 +232,13 @@ data class MarketingVisit(
     val hasPhoto: Boolean = false,
     val photoBase64: String = "",
     val optionalLocationText: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class PaymentRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val receiptNumber: String = "",
     val customerId: String = "",
     val customerName: String = "",
@@ -253,17 +253,16 @@ data class PaymentRecord(
     val verifiedByName: String = "",
     val createdByUid: String = "",
     val createdByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 ) {
     val mode: PaymentMode get() = PaymentMode.fromRaw(paymentMode)
     val status: VerificationStatus get() = VerificationStatus.fromRaw(verificationStatus)
 }
 
 @Keep
-@IgnoreExtraProperties
 data class AppNotification(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val targetRole: String = "ADMIN",
     val targetUid: String = "",
     val type: String = "INFO",
@@ -273,14 +272,13 @@ data class AppNotification(
     val dateLabel: String = "",
     val timeLabel: String = "",
     val readByUids: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null,
+    val updatedAt: AppTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class AuditLog(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val action: String = "",
     val entityType: String = "",
     val entityId: String = "",
@@ -288,19 +286,18 @@ data class AuditLog(
     val actorUid: String = "",
     val actorName: String = "",
     val actorRole: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null
 )
 
 @Keep
-@IgnoreExtraProperties
 data class BackupRecord(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val backupLabel: String = "",
     val recordCountsSummary: String = "",
     val backupType: String = "MANUAL_EXPORT",
     val createdByUid: String = "",
     val createdByName: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: AppTimestamp? = null
 )
 
 /**

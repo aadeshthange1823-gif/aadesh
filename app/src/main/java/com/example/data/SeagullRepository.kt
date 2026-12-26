@@ -1,175 +1,107 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
 import java.util.Locale
+import java.util.UUID
 
 class SeagullRepository(
-    val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    internal val dao: RecordDao,
+    internal val currentUserIdProvider: () -> String? = { null }
 ) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        dao = SeagullLocalDatabase.getInstance(context).recordDao(),
+        currentUserIdProvider = { LocalSessionPrefs.getActiveStaffId(context) }
     )
 
+    internal var activeUid: String? = null
+    internal var activeEmail: String = ""
+
+    internal fun setSession(staff: StaffMember?) {
+        activeUid = staff?.authUid?.ifBlank { staff.id }
+        activeEmail = staff?.googleEmail.orEmpty()
+    }
+
     internal fun requireUserId(): String =
-        auth.currentUser?.uid
-            ?: throw IllegalStateException("Please sign in with Google before continuing.")
+        activeUid ?: currentUserIdProvider()
+            ?: throw IllegalStateException("Please sign in before continuing.")
 
-    internal fun currentEmail(): String =
-        auth.currentUser?.email?.lowercase(Locale.ROOT)?.trim().orEmpty()
+    internal fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
 
-    private fun <T> Flow<T>.logAndRethrow(uid: String, path: String, op: OperationType = OperationType.LIST): Flow<T> =
-        this.catch { error ->
-            val fsError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsError == null && error is CancellationException) throw error
-            val toLog = fsError ?: (error as? Exception)
-            if (toLog != null && auth.currentUser?.uid == uid) {
-                handleFirestoreError(toLog, op, path)
-            }
-            throw error
-        }
-
-    // --- COMPANY SETUP & SESSION ---
-    fun observeCompanyConfig(): Flow<CompanyConfig?> = flow {
-        val uid = requireUserId()
-        emitAll(
-            db.collection("company_config").document("main")
-                .snapshots()
-                .map { snap ->
-                    if (snap.exists()) {
-                        snap.toObject(CompanyConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                    } else null
-                }
-                .logAndRethrow(uid, "company_config/main", OperationType.GET)
-        )
+    // --- COMPANY SETUP & LOCAL AUTH ---
+    suspend fun isSetupCompleted(): Boolean {
+        val doc = dao.getDocument(COL_COMPANY_CONFIG, "main") ?: return false
+        return runCatching { LocalJsonCodec.decodeCompanyConfig(doc.id, doc.payloadJson).setupCompleted }
+            .getOrDefault(false)
     }
 
     suspend fun getCompanyConfigOnce(): Result<CompanyConfig?> = try {
-        requireUserId()
-        val snap = db.collection("company_config").document("main").get().await()
-        val cfg = if (snap.exists()) {
-            snap.toObject(CompanyConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-        } else null
+        val doc = dao.getDocument(COL_COMPANY_CONFIG, "main")
+        val cfg = doc?.let { LocalJsonCodec.decodeCompanyConfig(it.id, it.payloadJson) }
         Result.success(cfg)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.GET, "company_config/main")
+        handleFirestoreError(e, OperationType.GET, "$COL_COMPANY_CONFIG/main")
         Result.failure(e)
     }
 
-    /**
-     * Resolves the signed-in user's StaffMember record and claims their authUid + role marker doc if needed.
-     */
-    suspend fun resolveAndClaimCurrentStaff(): Result<StaffMember?> = try {
-        val uid = requireUserId()
-        val email = currentEmail()
-        val emailVerified = auth.currentUser?.isEmailVerified == true
+    suspend fun authenticateLocalUser(usernameOrEmail: String, passwordOrPin: String): Result<StaffMember> = try {
+        val key = usernameOrEmail.trim().lowercase(Locale.ROOT)
+        require(key.isNotBlank()) { "Enter username." }
+        require(passwordOrPin.isNotBlank()) { "Enter password / PIN." }
 
-        // 1. Try matching by linked authUid
-        val byUid = db.collection("staff")
-            .whereEqualTo("authUid", uid)
-            .get()
-            .await()
-            .toObjects(StaffMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            .firstOrNull()
+        val allStaff = dao.listCollection(COL_STAFF).map { LocalJsonCodec.decodeStaff(it.id, it.payloadJson) }
+        val match = allStaff.firstOrNull {
+            it.username.trim().lowercase(Locale.ROOT) == key ||
+                (it.googleEmail.isNotBlank() && it.googleEmail.trim().lowercase(Locale.ROOT) == key)
+        } ?: return Result.failure(IllegalArgumentException("No staff account found for '$key'."))
 
-        if (byUid != null) {
-            if (byUid.active) ensureRoleMarker(uid, email, byUid)
-            return Result.success(byUid)
+        if (!match.active) {
+            return Result.failure(IllegalStateException("This account is deactivated. Contact Admin."))
         }
-
-        // 2. Try claiming pre-registered invite by verified Google email
-        if (emailVerified && email.isNotBlank()) {
-            val byEmail = db.collection("staff")
-                .whereEqualTo("googleEmail", email)
-                .get()
-                .await()
-                .toObjects(StaffMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                .firstOrNull()
-
-            if (byEmail != null) {
-                if (byEmail.authUid.isBlank()) {
-                    db.collection("staff").document(byEmail.id).update(
-                        mapOf(
-                            "authUid" to uid,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
-                }
-                val claimed = byEmail.copy(authUid = uid)
-                if (claimed.active) ensureRoleMarker(uid, email, claimed)
-                return Result.success(claimed)
-            }
+        if (match.passwordHash.isBlank()) {
+            return Result.failure(IllegalStateException("No password/PIN is set for this account. Contact Admin."))
         }
-        Result.success(null)
+        if (!SecurityUtils.verifySecret(passwordOrPin, match.passwordSalt, match.passwordHash)) {
+            return Result.failure(IllegalArgumentException("Incorrect password / PIN. Please try again."))
+        }
+        val uid = match.authUid.ifBlank { match.id }
+        val normalized = match.copy(authUid = uid)
+        setSession(normalized)
+        Result.success(normalized)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.GET, "staff")
         Result.failure(e)
     }
 
-    private suspend fun ensureRoleMarker(uid: String, email: String, staff: StaffMember) {
-        if (staff.staffRole.isAdmin) {
-            val docRef = db.collection("admins").document(uid)
-            val snap = docRef.get().await()
-            if (!snap.exists()) {
-                docRef.set(
-                    mapOf(
-                        "uid" to uid,
-                        "staffId" to staff.id,
-                        "email" to (email.ifBlank { staff.googleEmail }),
-                        "displayName" to staff.fullName,
-                        "adminSlot" to staff.role,
-                        "active" to staff.active,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-        } else {
-            val docRef = db.collection("active_staff").document(uid)
-            val snap = docRef.get().await()
-            if (!snap.exists()) {
-                docRef.set(
-                    mapOf(
-                        "uid" to uid,
-                        "staffId" to staff.id,
-                        "email" to (email.ifBlank { staff.googleEmail }),
-                        "displayName" to staff.fullName,
-                        "active" to staff.active,
-                        "fieldMarketing" to staff.fieldMarketing,
-                        "canGenerateAgreement" to staff.canGenerateAgreement,
-                        "canEditOwnVisit" to staff.canEditOwnVisit,
-                        "canViewAllCustomers" to staff.canViewAllCustomers,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
+    suspend fun getStaffById(staffId: String): Result<StaffMember?> = try {
+        val doc = dao.getDocument(COL_STAFF, staffId)
+        val staff = doc?.let {
+            val decoded = LocalJsonCodec.decodeStaff(it.id, it.payloadJson)
+            decoded.copy(authUid = decoded.authUid.ifBlank { decoded.id })
         }
+        Result.success(staff)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    suspend fun resolveAndClaimCurrentStaff(): Result<StaffMember?> = try {
+        val uid = requireUserId()
+        val staff = dao.listCollection(COL_STAFF)
+            .map { LocalJsonCodec.decodeStaff(it.id, it.payloadJson) }
+            .firstOrNull { it.authUid == uid || it.id == uid }
+            ?.let { it.copy(authUid = it.authUid.ifBlank { it.id }) }
+        Result.success(staff)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     data class SetupStaffInput(
@@ -193,145 +125,123 @@ class SeagullRepository(
         preferredLanguage: String,
         accounts: List<SetupStaffInput>
     ): Result<StaffMember> = try {
-        val uid = requireUserId()
-        val email = currentEmail()
+        val nowMillis = System.currentTimeMillis()
+        val nowTs = AppTimestamp(nowMillis / 1000L, 0)
         val ownerInput = accounts.firstOrNull { it.role == StaffRole.ADMIN_1 }
             ?: error("Admin 1 (Owner) account is required.")
-
-        // Create Admin 1 staff record + marker first (while company_config/main does not exist)
-        val ownerStaffRef = db.collection("staff").document("admin_owner_1")
-        val ownerSalt = SecurityUtils.generateSalt()
-        val ownerHash = if (ownerInput.pinOrPassword.isNotBlank()) SecurityUtils.hashSecret(ownerInput.pinOrPassword, ownerSalt) else ""
-        val ownerPayload = mapOf(
-            "username" to ownerInput.username.trim().lowercase(Locale.ROOT),
-            "fullName" to ownerInput.fullName.trim(),
-            "role" to StaffRole.ADMIN_1.name,
-            "googleEmail" to email.ifBlank { ownerInput.googleEmail.trim().lowercase(Locale.ROOT) },
-            "authUid" to uid,
-            "mobile" to ownerInput.mobile.trim(),
-            "designation" to ownerInput.designation.trim().ifBlank { "Owner / Admin" },
-            "fieldMarketing" to ownerInput.fieldMarketing,
-            "active" to true,
-            "canGenerateAgreement" to true,
-            "canEditOwnVisit" to true,
-            "canViewAllCustomers" to true,
-            "passwordHash" to ownerHash,
-            "passwordSalt" to if (ownerHash.isNotBlank()) ownerSalt else "",
-            "createdByUid" to uid,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
-        ownerStaffRef.set(ownerPayload).await()
-
-        db.collection("admins").document(uid).set(
-            mapOf(
-                "uid" to uid,
-                "staffId" to ownerStaffRef.id,
-                "email" to email.ifBlank { ownerInput.googleEmail.trim().lowercase(Locale.ROOT) },
-                "displayName" to ownerInput.fullName.trim(),
-                "adminSlot" to StaffRole.ADMIN_1.name,
-                "active" to true,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        ).await()
-
-        // Lock company config
-        db.collection("company_config").document("main").set(
-            mapOf(
-                "companyName" to companyName.trim(),
-                "publicName" to publicName.trim(),
-                "contactPhone" to contactPhone.trim(),
-                "ownerUid" to uid,
-                "ownerEmail" to email.ifBlank { ownerInput.googleEmail.trim().lowercase(Locale.ROOT) },
-                "setupCompleted" to true,
-                "preferredLanguage" to preferredLanguage,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        ).await()
-
-        // Create remaining accounts (Admin 2 + 5 employees)
-        accounts.filter { it.role != StaffRole.ADMIN_1 }.forEachIndexed { idx, input ->
-            if (input.fullName.isBlank() || input.username.isBlank() || input.googleEmail.isBlank()) return@forEachIndexed
-            val salt = SecurityUtils.generateSalt()
-            val hash = if (input.pinOrPassword.isNotBlank()) SecurityUtils.hashSecret(input.pinOrPassword, salt) else ""
-            val docId = if (input.role == StaffRole.ADMIN_2) "admin_sir_2" else "emp_${idx + 1}"
-            db.collection("staff").document(docId).set(
-                mapOf(
-                    "username" to input.username.trim().lowercase(Locale.ROOT),
-                    "fullName" to input.fullName.trim(),
-                    "role" to input.role.name,
-                    "googleEmail" to input.googleEmail.trim().lowercase(Locale.ROOT),
-                    "authUid" to "",
-                    "mobile" to input.mobile.trim(),
-                    "designation" to input.designation.trim().ifBlank {
-                        if (input.fieldMarketing) "Field Marketing Executive" else "Office Executive"
-                    },
-                    "fieldMarketing" to input.fieldMarketing,
-                    "active" to true,
-                    "canGenerateAgreement" to input.canGenerateAgreement,
-                    "canEditOwnVisit" to input.canEditOwnVisit,
-                    "canViewAllCustomers" to input.canViewAllCustomers,
-                    "passwordHash" to hash,
-                    "passwordSalt" to if (hash.isNotBlank()) salt else "",
-                    "createdByUid" to uid,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+        require(ownerInput.fullName.isNotBlank() && ownerInput.username.isNotBlank()) {
+            "Admin 1 full name and username are required."
+        }
+        require(ownerInput.pinOrPassword.length >= 4) {
+            "Set an Admin 1 password / PIN (at least 4 characters)."
         }
 
-        // Write initial blank agreement draft container ready for admin to paste legal terms
-        db.collection("agreement_drafts").document("master").set(
-            mapOf(
-                "title" to "Master Security Agreement Draft",
-                "bodyText" to "Paste or type your authorized agreement draft here. Available placeholders: {CUSTOMER_NAME}, {MOBILE}, {AGREEMENT_DATE}, {VEHICLE_NUMBER}",
-                "updatedByUid" to uid,
-                "updatedByName" to ownerInput.fullName.trim(),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        ).await()
+        val ownerId = "admin_owner_1"
+        val ownerSalt = SecurityUtils.generateSalt()
+        val ownerHash = SecurityUtils.hashSecret(ownerInput.pinOrPassword, ownerSalt)
+        val owner = StaffMember(
+            id = ownerId,
+            username = ownerInput.username.trim().lowercase(Locale.ROOT),
+            fullName = ownerInput.fullName.trim(),
+            role = StaffRole.ADMIN_1.name,
+            googleEmail = ownerInput.googleEmail.trim().lowercase(Locale.ROOT),
+            authUid = ownerId,
+            mobile = ownerInput.mobile.trim(),
+            designation = ownerInput.designation.trim().ifBlank { "Owner / Admin" },
+            fieldMarketing = ownerInput.fieldMarketing,
+            active = true,
+            canGenerateAgreement = true,
+            canEditOwnVisit = true,
+            canViewAllCustomers = true,
+            passwordHash = ownerHash,
+            passwordSalt = ownerSalt,
+            createdByUid = ownerId,
+            createdAt = nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_STAFF, owner.id, LocalJsonCodec.encodeStaff(owner), nowMillis, nowMillis))
 
+        val cfg = CompanyConfig(
+            id = "main",
+            companyName = companyName.trim().ifBlank { "SEAGULL ENTERPRISES PRIVATE FINANCE" },
+            publicName = publicName.trim().ifBlank { "SANTOSH . S. HARCHANDE" },
+            contactPhone = contactPhone.trim().ifBlank { "9867365562" },
+            ownerUid = ownerId,
+            ownerEmail = owner.googleEmail,
+            setupCompleted = true,
+            preferredLanguage = preferredLanguage,
+            createdAt = nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_COMPANY_CONFIG, "main", LocalJsonCodec.encodeCompanyConfig(cfg), nowMillis, nowMillis))
+
+        accounts.filter { it.role != StaffRole.ADMIN_1 }.forEachIndexed { idx, input ->
+            if (input.fullName.isBlank() || input.username.isBlank()) return@forEachIndexed
+            val salt = if (input.pinOrPassword.isNotBlank()) SecurityUtils.generateSalt() else ""
+            val hash = if (input.pinOrPassword.isNotBlank()) SecurityUtils.hashSecret(input.pinOrPassword, salt) else ""
+            val docId = if (input.role == StaffRole.ADMIN_2) "admin_sir_2" else "emp_${idx + 1}"
+            val member = StaffMember(
+                id = docId,
+                username = input.username.trim().lowercase(Locale.ROOT),
+                fullName = input.fullName.trim(),
+                role = input.role.name,
+                googleEmail = input.googleEmail.trim().lowercase(Locale.ROOT),
+                authUid = docId,
+                mobile = input.mobile.trim(),
+                designation = input.designation.trim().ifBlank {
+                    if (input.fieldMarketing) "Field Marketing Executive" else "Office Executive"
+                },
+                fieldMarketing = input.fieldMarketing,
+                active = true,
+                canGenerateAgreement = input.canGenerateAgreement,
+                canEditOwnVisit = input.canEditOwnVisit,
+                canViewAllCustomers = input.canViewAllCustomers,
+                passwordHash = hash,
+                passwordSalt = salt,
+                createdByUid = ownerId,
+                createdAt = nowTs,
+                updatedAt = nowTs
+            )
+            dao.upsert(RecordEntity(COL_STAFF, member.id, LocalJsonCodec.encodeStaff(member), nowMillis, nowMillis))
+        }
+
+        val initialDraft = AgreementDraft(
+            id = "master",
+            title = "Master Security Agreement Draft",
+            bodyText = "Paste or type your authorized agreement draft here. Available placeholders: {CUSTOMER_NAME}, {MOBILE}, {AGREEMENT_DATE}, {VEHICLE_NUMBER}",
+            updatedByUid = ownerId,
+            updatedByName = owner.fullName,
+            createdAt = nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_DRAFTS, "master", LocalJsonCodec.encodeDraft(initialDraft), nowMillis, nowMillis))
+
+        setSession(owner)
         recordAuditLog(
             action = "COMPANY_SETUP",
             entityType = "CompanyConfig",
             entityId = "main",
-            summary = "Completed initial company setup with ${accounts.size} staff accounts.",
-            actorUid = uid,
-            actorName = ownerInput.fullName.trim(),
-            actorRole = StaffRole.ADMIN_1.name
+            summary = "Completed offline company setup on this device.",
+            actorUid = ownerId,
+            actorName = owner.fullName,
+            actorRole = owner.role
         )
-
-        val ownerObj = ownerStaffRef.get().await()
-            .toObject(StaffMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            ?: StaffMember(id = ownerStaffRef.id, fullName = ownerInput.fullName, role = StaffRole.ADMIN_1.name, authUid = uid)
-        Result.success(ownerObj)
+        Result.success(owner)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.WRITE, "company_config/main")
+        handleFirestoreError(e, OperationType.WRITE, "$COL_COMPANY_CONFIG/main")
         Result.failure(e)
     }
 
     // --- STAFF MANAGEMENT ---
-    fun observeStaff(isAdmin: Boolean): Flow<List<StaffMember>> = flow {
-        val uid = requireUserId()
-        val query = if (isAdmin) {
-            db.collection("staff")
-        } else {
-            db.collection("staff").whereEqualTo("authUid", uid)
+    fun observeStaff(isAdmin: Boolean): Flow<List<StaffMember>> =
+        dao.observeCollection(COL_STAFF).map { rows ->
+            val uid = activeUid ?: currentUserIdProvider().orEmpty()
+            rows.map { LocalJsonCodec.decodeStaff(it.id, it.payloadJson) }
+                .filter { isAdmin || it.authUid == uid || it.id == uid }
+                .sortedWith(compareBy({ !it.staffRole.isAdmin }, { it.fullName.lowercase(Locale.ROOT) }))
         }
-        emitAll(
-            query.snapshots()
-                .map { snap ->
-                    snap.toObjects(StaffMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedWith(compareBy({ !it.staffRole.isAdmin }, { it.fullName.lowercase(Locale.ROOT) }))
-                }
-                .logAndRethrow(uid, "staff")
-        )
-    }
 
     suspend fun saveStaffMember(
         existingId: String?,
@@ -340,86 +250,41 @@ class SeagullRepository(
         actor: StaffMember
     ): Result<Unit> = try {
         val uid = requireUserId()
-        val ref = if (existingId.isNullOrBlank()) db.collection("staff").document() else db.collection("staff").document(existingId)
-        val salt = if (input.pinOrPassword.isNotBlank()) SecurityUtils.generateSalt() else ""
-        val hash = if (input.pinOrPassword.isNotBlank()) SecurityUtils.hashSecret(input.pinOrPassword, salt) else ""
+        val nowMillis = System.currentTimeMillis()
+        val nowTs = AppTimestamp(nowMillis / 1000L, 0)
+        val docId = if (existingId.isNullOrBlank()) newId() else existingId
+        val existingDoc = if (!existingId.isNullOrBlank()) dao.getDocument(COL_STAFF, existingId) else null
+        val existing = existingDoc?.let { LocalJsonCodec.decodeStaff(it.id, it.payloadJson) }
 
-        if (existingId.isNullOrBlank()) {
-            ref.set(
-                mapOf(
-                    "username" to input.username.trim().lowercase(Locale.ROOT),
-                    "fullName" to input.fullName.trim(),
-                    "role" to input.role.name,
-                    "googleEmail" to input.googleEmail.trim().lowercase(Locale.ROOT),
-                    "authUid" to "",
-                    "mobile" to input.mobile.trim(),
-                    "designation" to input.designation.trim(),
-                    "fieldMarketing" to input.fieldMarketing,
-                    "active" to active,
-                    "canGenerateAgreement" to input.canGenerateAgreement,
-                    "canEditOwnVisit" to input.canEditOwnVisit,
-                    "canViewAllCustomers" to input.canViewAllCustomers,
-                    "passwordHash" to hash,
-                    "passwordSalt" to salt,
-                    "createdByUid" to uid,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        } else {
-            val updates = mutableMapOf<String, Any>(
-                "username" to input.username.trim().lowercase(Locale.ROOT),
-                "fullName" to input.fullName.trim(),
-                "role" to input.role.name,
-                "googleEmail" to input.googleEmail.trim().lowercase(Locale.ROOT),
-                "mobile" to input.mobile.trim(),
-                "designation" to input.designation.trim(),
-                "fieldMarketing" to input.fieldMarketing,
-                "active" to active,
-                "canGenerateAgreement" to input.canGenerateAgreement,
-                "canEditOwnVisit" to input.canEditOwnVisit,
-                "canViewAllCustomers" to input.canViewAllCustomers,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (hash.isNotBlank()) {
-                updates["passwordHash"] = hash
-                updates["passwordSalt"] = salt
-            }
-            ref.update(updates).await()
+        val salt = if (input.pinOrPassword.isNotBlank()) SecurityUtils.generateSalt() else existing?.passwordSalt.orEmpty()
+        val hash = if (input.pinOrPassword.isNotBlank()) SecurityUtils.hashSecret(input.pinOrPassword, salt) else existing?.passwordHash.orEmpty()
 
-            // Sync or revoke active_staff / admins marker immediately
-            val existingStaff = ref.get().await()
-                .toObject(StaffMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            if (existingStaff != null && existingStaff.authUid.isNotBlank()) {
-                if (!active) {
-                    db.collection("active_staff").document(existingStaff.authUid).delete().await()
-                    if (existingStaff.authUid != uid) {
-                        db.collection("admins").document(existingStaff.authUid).delete().await()
-                    }
-                } else if (!existingStaff.staffRole.isAdmin) {
-                    db.collection("active_staff").document(existingStaff.authUid).set(
-                        mapOf(
-                            "uid" to existingStaff.authUid,
-                            "staffId" to existingStaff.id,
-                            "email" to existingStaff.googleEmail,
-                            "displayName" to input.fullName.trim(),
-                            "active" to true,
-                            "fieldMarketing" to input.fieldMarketing,
-                            "canGenerateAgreement" to input.canGenerateAgreement,
-                            "canEditOwnVisit" to input.canEditOwnVisit,
-                            "canViewAllCustomers" to input.canViewAllCustomers,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
-                }
-            }
-        }
+        val saved = StaffMember(
+            id = docId,
+            username = input.username.trim().lowercase(Locale.ROOT),
+            fullName = input.fullName.trim(),
+            role = input.role.name,
+            googleEmail = input.googleEmail.trim().lowercase(Locale.ROOT),
+            authUid = existing?.authUid?.ifBlank { docId } ?: docId,
+            mobile = input.mobile.trim(),
+            designation = input.designation.trim(),
+            fieldMarketing = input.fieldMarketing,
+            active = active,
+            canGenerateAgreement = input.canGenerateAgreement,
+            canEditOwnVisit = input.canEditOwnVisit,
+            canViewAllCustomers = input.canViewAllCustomers,
+            passwordHash = hash,
+            passwordSalt = salt,
+            createdByUid = existing?.createdByUid ?: uid,
+            createdAt = existing?.createdAt ?: nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_STAFF, docId, LocalJsonCodec.encodeStaff(saved), existingDoc?.createdMillis ?: nowMillis, nowMillis))
 
         recordAuditLog(
             action = if (existingId.isNullOrBlank()) "STAFF_CREATE" else "STAFF_EDIT",
             entityType = "StaffMember",
-            entityId = ref.id,
+            entityId = docId,
             summary = "${if (existingId.isNullOrBlank()) "Added" else "Updated"} ${input.fullName} (${input.role.label}, active=$active)",
             actorUid = uid,
             actorName = actor.fullName,
@@ -429,47 +294,37 @@ class SeagullRepository(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.WRITE, "staff")
+        handleFirestoreError(e, OperationType.WRITE, COL_STAFF)
         Result.failure(e)
     }
 
     suspend fun changeOwnPin(staffId: String, newPin: String): Result<Unit> = try {
         requireUserId()
         require(newPin.length >= 4) { "Passcode/PIN must be at least 4 characters." }
+        val doc = dao.getDocument(COL_STAFF, staffId)
+            ?: return Result.failure(IllegalStateException("Staff record not found."))
+        val current = LocalJsonCodec.decodeStaff(doc.id, doc.payloadJson)
         val salt = SecurityUtils.generateSalt()
         val hash = SecurityUtils.hashSecret(newPin, salt)
-        db.collection("staff").document(staffId).update(
-            mapOf(
-                "passwordHash" to hash,
-                "passwordSalt" to salt,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        ).await()
+        val nowMillis = System.currentTimeMillis()
+        val updated = current.copy(passwordHash = hash, passwordSalt = salt, updatedAt = AppTimestamp(nowMillis / 1000L, 0))
+        dao.upsert(RecordEntity(COL_STAFF, staffId, LocalJsonCodec.encodeStaff(updated), doc.createdMillis, nowMillis))
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.UPDATE, "staff/$staffId")
+        handleFirestoreError(e, OperationType.UPDATE, "$COL_STAFF/$staffId")
         Result.failure(e)
     }
 
     // --- CUSTOMERS ---
-    fun observeCustomers(isAdmin: Boolean, canViewAll: Boolean): Flow<List<Customer>> = flow {
-        val uid = requireUserId()
-        val query = if (isAdmin || canViewAll) {
-            db.collection("customers")
-        } else {
-            db.collection("customers").whereEqualTo("createdByUid", uid)
+    fun observeCustomers(isAdmin: Boolean, canViewAll: Boolean): Flow<List<Customer>> =
+        dao.observeCollection(COL_CUSTOMERS).map { rows ->
+            val uid = activeUid ?: currentUserIdProvider().orEmpty()
+            rows.map { LocalJsonCodec.decodeCustomer(it.id, it.payloadJson) }
+                .filter { isAdmin || canViewAll || it.createdByUid == uid }
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
         }
-        emitAll(
-            query.snapshots()
-                .map { snap ->
-                    snap.toObjects(Customer::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.seconds ?: 0L }
-                }
-                .logAndRethrow(uid, "customers")
-        )
-    }
 
     suspend fun saveCustomer(
         existingId: String?,
@@ -487,23 +342,31 @@ class SeagullRepository(
         require(SecurityUtils.isValidMobile(mobile)) { "Enter valid mobile number." }
         require(address.trim().length >= 2) { "Enter customer address." }
 
-        val ref = if (existingId.isNullOrBlank()) db.collection("customers").document() else db.collection("customers").document(existingId)
+        val nowMillis = System.currentTimeMillis()
+        val nowTs = AppTimestamp(nowMillis / 1000L, 0)
         val isCreate = existingId.isNullOrBlank()
+        val docId = if (isCreate) newId() else existingId!!
+        val existingDoc = if (!isCreate) dao.getDocument(COL_CUSTOMERS, docId) else null
+        val existing = existingDoc?.let { LocalJsonCodec.decodeCustomer(it.id, it.payloadJson) }
+
+        val record = Customer(
+            id = docId,
+            fullName = fullName.trim(),
+            mobile = mobile.trim(),
+            address = address.trim(),
+            vehicleNumber = vehicleNumber.trim().uppercase(Locale.ROOT),
+            vehicleDetails = vehicleDetails.trim(),
+            financeCategory = category.name,
+            notes = notes.trim(),
+            assignedEmployeeUid = existing?.assignedEmployeeUid.orEmpty(),
+            createdByUid = existing?.createdByUid ?: uid,
+            createdByName = existing?.createdByName ?: actor.fullName,
+            createdAt = existing?.createdAt ?: nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_CUSTOMERS, docId, LocalJsonCodec.encodeCustomer(record), existingDoc?.createdMillis ?: nowMillis, nowMillis))
+
         if (isCreate) {
-            val payload = mapOf(
-                "fullName" to fullName.trim(),
-                "mobile" to mobile.trim(),
-                "address" to address.trim(),
-                "vehicleNumber" to vehicleNumber.trim().uppercase(Locale.ROOT),
-                "vehicleDetails" to vehicleDetails.trim(),
-                "financeCategory" to category.name,
-                "notes" to notes.trim(),
-                "createdByUid" to uid,
-                "createdByName" to actor.fullName,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            ref.set(payload).await()
             createNotification(
                 targetRole = "ADMIN",
                 targetUid = "",
@@ -512,40 +375,27 @@ class SeagullRepository(
                 message = "${fullName.trim()} (${category.label}) added by ${actor.fullName}",
                 actorName = actor.fullName
             )
-        } else {
-            ref.update(
-                mapOf(
-                    "fullName" to fullName.trim(),
-                    "mobile" to mobile.trim(),
-                    "address" to address.trim(),
-                    "vehicleNumber" to vehicleNumber.trim().uppercase(Locale.ROOT),
-                    "vehicleDetails" to vehicleDetails.trim(),
-                    "financeCategory" to category.name,
-                    "notes" to notes.trim(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
         }
         recordAuditLog(
             action = if (isCreate) "CUSTOMER_CREATE" else "CUSTOMER_EDIT",
             entityType = "Customer",
-            entityId = ref.id,
+            entityId = docId,
             summary = "${if (isCreate) "Created" else "Edited"} customer ${fullName.trim()} (${mobile.trim()})",
             actorUid = uid,
             actorName = actor.fullName,
             actorRole = actor.role
         )
-        Result.success(ref.id)
+        Result.success(docId)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.WRITE, "customers")
+        handleFirestoreError(e, OperationType.WRITE, COL_CUSTOMERS)
         Result.failure(e)
     }
 
     suspend fun deleteCustomer(customer: Customer, actor: StaffMember): Result<Unit> = try {
         val uid = requireUserId()
-        db.collection("customers").document(customer.id).delete().await()
+        dao.delete(COL_CUSTOMERS, customer.id)
         recordAuditLog(
             action = "CUSTOMER_DELETE",
             entityType = "Customer",
@@ -559,38 +409,18 @@ class SeagullRepository(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.DELETE, "customers/${customer.id}")
+        handleFirestoreError(e, OperationType.DELETE, "$COL_CUSTOMERS/${customer.id}")
         Result.failure(e)
     }
 
     // --- ENQUIRIES ---
-    fun observeEnquiries(isAdmin: Boolean): Flow<List<Enquiry>> = flow {
-        val uid = requireUserId()
-        if (isAdmin) {
-            emitAll(
-                db.collection("enquiries").snapshots()
-                    .map { snap ->
-                        snap.toObjects(Enquiry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                            .sortedByDescending { it.createdAt?.seconds ?: 0L }
-                    }
-                    .logAndRethrow(uid, "enquiries")
-            )
-        } else {
-            val createdFlow = db.collection("enquiries")
-                .whereEqualTo("createdByUid", uid)
-                .snapshots()
-                .map { it.toObjects(Enquiry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-            val assignedFlow = db.collection("enquiries")
-                .whereEqualTo("assignedEmployeeUid", uid)
-                .snapshots()
-                .map { it.toObjects(Enquiry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-            emitAll(
-                combine(createdFlow, assignedFlow) { c, a ->
-                    (c + a).distinctBy { it.id }.sortedByDescending { it.createdAt?.seconds ?: 0L }
-                }.logAndRethrow(uid, "enquiries")
-            )
+    fun observeEnquiries(isAdmin: Boolean): Flow<List<Enquiry>> =
+        dao.observeCollection(COL_ENQUIRIES).map { rows ->
+            val uid = activeUid ?: currentUserIdProvider().orEmpty()
+            rows.map { LocalJsonCodec.decodeEnquiry(it.id, it.payloadJson) }
+                .filter { isAdmin || it.createdByUid == uid || it.assignedEmployeeUid == uid }
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
         }
-    }
 
     suspend fun saveEnquiry(
         existingId: String?,
@@ -609,25 +439,41 @@ class SeagullRepository(
         require(customerName.trim().length >= 2) { "Customer name is required." }
         require(SecurityUtils.isValidMobile(mobile)) { "Valid mobile number is required." }
 
-        val ref = if (existingId.isNullOrBlank()) db.collection("enquiries").document() else db.collection("enquiries").document(existingId)
-        if (existingId.isNullOrBlank()) {
-            ref.set(
-                mapOf(
-                    "customerName" to customerName.trim(),
-                    "mobile" to mobile.trim(),
-                    "serviceRequired" to serviceRequired.name,
-                    "enquiryDate" to enquiryDate.ifBlank { DateFormatUtils.todayKey() },
-                    "followUpDate" to followUpDate.trim(),
-                    "notes" to notes.trim(),
-                    "assignedEmployeeUid" to assignedEmployeeUid.trim(),
-                    "assignedEmployeeName" to assignedEmployeeName.trim(),
-                    "status" to status.name,
-                    "createdByUid" to uid,
-                    "createdByName" to actor.fullName,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+        val nowMillis = System.currentTimeMillis()
+        val nowTs = AppTimestamp(nowMillis / 1000L, 0)
+        val isCreate = existingId.isNullOrBlank()
+        val docId = if (isCreate) newId() else existingId!!
+        val existingDoc = if (!isCreate) dao.getDocument(COL_ENQUIRIES, docId) else null
+        val existing = existingDoc?.let { LocalJsonCodec.decodeEnquiry(it.id, it.payloadJson) }
+
+        val saved = if (isCreate || actor.staffRole.isAdmin) {
+            Enquiry(
+                id = docId,
+                customerName = customerName.trim(),
+                mobile = mobile.trim(),
+                serviceRequired = serviceRequired.name,
+                enquiryDate = if (isCreate) enquiryDate.ifBlank { DateFormatUtils.todayKey() } else (existing?.enquiryDate ?: enquiryDate),
+                followUpDate = followUpDate.trim(),
+                notes = notes.trim(),
+                assignedEmployeeUid = assignedEmployeeUid.trim(),
+                assignedEmployeeName = assignedEmployeeName.trim(),
+                status = status.name,
+                createdByUid = existing?.createdByUid ?: uid,
+                createdByName = existing?.createdByName ?: actor.fullName,
+                createdAt = existing?.createdAt ?: nowTs,
+                updatedAt = nowTs
+            )
+        } else {
+            (existing ?: Enquiry(id = docId)).copy(
+                status = status.name,
+                followUpDate = followUpDate.trim(),
+                notes = notes.trim(),
+                updatedAt = nowTs
+            )
+        }
+        dao.upsert(RecordEntity(COL_ENQUIRIES, docId, LocalJsonCodec.encodeEnquiry(saved), existingDoc?.createdMillis ?: nowMillis, nowMillis))
+
+        if (isCreate) {
             createNotification(
                 targetRole = "ADMIN",
                 targetUid = "",
@@ -646,79 +492,38 @@ class SeagullRepository(
                     actorName = actor.fullName
                 )
             }
-        } else {
-            val updates = if (actor.staffRole.isAdmin) {
-                mapOf(
-                    "customerName" to customerName.trim(),
-                    "mobile" to mobile.trim(),
-                    "serviceRequired" to serviceRequired.name,
-                    "followUpDate" to followUpDate.trim(),
-                    "notes" to notes.trim(),
-                    "assignedEmployeeUid" to assignedEmployeeUid.trim(),
-                    "assignedEmployeeName" to assignedEmployeeName.trim(),
-                    "status" to status.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            } else {
-                mapOf(
-                    "status" to status.name,
-                    "followUpDate" to followUpDate.trim(),
-                    "notes" to notes.trim(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            }
-            ref.update(updates).await()
         }
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.WRITE, "enquiries")
+        handleFirestoreError(e, OperationType.WRITE, COL_ENQUIRIES)
         Result.failure(e)
     }
 
     // --- AGREEMENT DRAFT & GENERATED AGREEMENTS ---
-    fun observeMasterDraft(): Flow<AgreementDraft?> = flow {
-        val uid = requireUserId()
-        emitAll(
-            db.collection("agreement_drafts").document("master")
-                .snapshots()
-                .map { snap ->
-                    if (snap.exists()) {
-                        snap.toObject(AgreementDraft::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                    } else null
-                }
-                .logAndRethrow(uid, "agreement_drafts/master", OperationType.GET)
-        )
-    }
+    fun observeMasterDraft(): Flow<AgreementDraft?> =
+        dao.observeDocument(COL_DRAFTS, "master").map { doc ->
+            doc?.let { LocalJsonCodec.decodeDraft(it.id, it.payloadJson) }
+        }
 
     suspend fun saveMasterDraft(title: String, bodyText: String, actor: StaffMember): Result<Unit> = try {
         val uid = requireUserId()
         require(bodyText.isNotBlank()) { "Agreement draft text cannot be empty." }
-        val ref = db.collection("agreement_drafts").document("master")
-        val snap = ref.get().await()
-        if (snap.exists()) {
-            ref.update(
-                mapOf(
-                    "title" to title.trim().ifBlank { "Master Security Agreement Draft" },
-                    "bodyText" to bodyText,
-                    "updatedByUid" to uid,
-                    "updatedByName" to actor.fullName,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        } else {
-            ref.set(
-                mapOf(
-                    "title" to title.trim().ifBlank { "Master Security Agreement Draft" },
-                    "bodyText" to bodyText,
-                    "updatedByUid" to uid,
-                    "updatedByName" to actor.fullName,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        }
+        val nowMillis = System.currentTimeMillis()
+        val nowTs = AppTimestamp(nowMillis / 1000L, 0)
+        val existingDoc = dao.getDocument(COL_DRAFTS, "master")
+        val existing = existingDoc?.let { LocalJsonCodec.decodeDraft(it.id, it.payloadJson) }
+        val saved = AgreementDraft(
+            id = "master",
+            title = title.trim().ifBlank { "Master Security Agreement Draft" },
+            bodyText = bodyText,
+            updatedByUid = uid,
+            updatedByName = actor.fullName,
+            createdAt = existing?.createdAt ?: nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_DRAFTS, "master", LocalJsonCodec.encodeDraft(saved), existingDoc?.createdMillis ?: nowMillis, nowMillis))
         recordAuditLog(
             action = "DRAFT_EDIT",
             entityType = "AgreementDraft",
@@ -732,26 +537,17 @@ class SeagullRepository(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.WRITE, "agreement_drafts/master")
+        handleFirestoreError(e, OperationType.WRITE, "$COL_DRAFTS/master")
         Result.failure(e)
     }
 
-    fun observeAgreements(isAdmin: Boolean): Flow<List<AgreementRecord>> = flow {
-        val uid = requireUserId()
-        val query = if (isAdmin) {
-            db.collection("agreements")
-        } else {
-            db.collection("agreements").whereEqualTo("createdByUid", uid)
+    fun observeAgreements(isAdmin: Boolean): Flow<List<AgreementRecord>> =
+        dao.observeCollection(COL_AGREEMENTS).map { rows ->
+            val uid = activeUid ?: currentUserIdProvider().orEmpty()
+            rows.map { LocalJsonCodec.decodeAgreement(it.id, it.payloadJson) }
+                .filter { isAdmin || it.createdByUid == uid }
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
         }
-        emitAll(
-            query.snapshots()
-                .map { snap ->
-                    snap.toObjects(AgreementRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.seconds ?: 0L }
-                }
-                .logAndRethrow(uid, "agreements")
-        )
-    }
 
     suspend fun createAgreementRecord(
         customer: Customer,
@@ -761,24 +557,26 @@ class SeagullRepository(
         actor: StaffMember
     ): Result<AgreementRecord> = try {
         val uid = requireUserId()
-        val ref = db.collection("agreements").document()
-        val agNo = "SG-${DateFormatUtils.todayKey().replace("-", "")}-${ref.id.take(4).uppercase(Locale.ROOT)}"
-        ref.set(
-            mapOf(
-                "agreementNumber" to agNo,
-                "customerId" to customer.id,
-                "customerName" to customer.fullName,
-                "mobile" to customer.mobile,
-                "vehicleNumber" to vehicleNumber.trim().uppercase(Locale.ROOT),
-                "financeCategory" to customer.financeCategory,
-                "agreementDate" to agreementDate.ifBlank { DateFormatUtils.todayKey() },
-                "renderedContent" to renderedContent,
-                "createdByUid" to uid,
-                "createdByName" to actor.fullName,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        ).await()
+        val nowMillis = System.currentTimeMillis()
+        val nowTs = AppTimestamp(nowMillis / 1000L, 0)
+        val docId = newId()
+        val agNo = "SG-${DateFormatUtils.todayKey().replace("-", "")}-${docId.take(4).uppercase(Locale.ROOT)}"
+        val record = AgreementRecord(
+            id = docId,
+            agreementNumber = agNo,
+            customerId = customer.id,
+            customerName = customer.fullName,
+            mobile = customer.mobile,
+            vehicleNumber = vehicleNumber.trim().uppercase(Locale.ROOT),
+            financeCategory = customer.financeCategory,
+            agreementDate = agreementDate.ifBlank { DateFormatUtils.todayKey() },
+            renderedContent = renderedContent,
+            createdByUid = uid,
+            createdByName = actor.fullName,
+            createdAt = nowTs,
+            updatedAt = nowTs
+        )
+        dao.upsert(RecordEntity(COL_AGREEMENTS, docId, LocalJsonCodec.encodeAgreement(record), nowMillis, nowMillis))
         createNotification(
             targetRole = "ADMIN",
             targetUid = "",
@@ -790,31 +588,17 @@ class SeagullRepository(
         recordAuditLog(
             action = "AGREEMENT_CREATE",
             entityType = "AgreementRecord",
-            entityId = ref.id,
+            entityId = docId,
             summary = "Generated agreement $agNo for ${customer.fullName}",
             actorUid = uid,
             actorName = actor.fullName,
             actorRole = actor.role
         )
-        Result.success(
-            AgreementRecord(
-                id = ref.id,
-                agreementNumber = agNo,
-                customerId = customer.id,
-                customerName = customer.fullName,
-                mobile = customer.mobile,
-                vehicleNumber = vehicleNumber.trim().uppercase(Locale.ROOT),
-                financeCategory = customer.financeCategory,
-                agreementDate = agreementDate.ifBlank { DateFormatUtils.todayKey() },
-                renderedContent = renderedContent,
-                createdByUid = uid,
-                createdByName = actor.fullName
-            )
-        )
+        Result.success(record)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.CREATE, "agreements")
+        handleFirestoreError(e, OperationType.CREATE, COL_AGREEMENTS)
         Result.failure(e)
     }
 
@@ -827,25 +611,28 @@ class SeagullRepository(
         actorName: String
     ) {
         try {
-            db.collection("notifications").document().set(
-                mapOf(
-                    "targetRole" to targetRole,
-                    "targetUid" to targetUid,
-                    "type" to type,
-                    "title" to title.take(120),
-                    "message" to message.take(400),
-                    "actorName" to actorName.take(120),
-                    "dateLabel" to DateFormatUtils.todayKey(),
-                    "timeLabel" to DateFormatUtils.formatTimeLabel(),
-                    "readByUids" to emptyList<String>(),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val nowMillis = System.currentTimeMillis()
+            val nowTs = AppTimestamp(nowMillis / 1000L, 0)
+            val id = newId()
+            val notif = AppNotification(
+                id = id,
+                targetRole = targetRole,
+                targetUid = targetUid,
+                type = type,
+                title = title.take(120),
+                message = message.take(400),
+                actorName = actorName.take(120),
+                dateLabel = DateFormatUtils.todayKey(),
+                timeLabel = DateFormatUtils.formatTimeLabel(),
+                readByUids = emptyList(),
+                createdAt = nowTs,
+                updatedAt = nowTs
+            )
+            dao.upsert(RecordEntity(COL_NOTIFICATIONS, id, LocalJsonCodec.encodeNotification(notif), nowMillis, nowMillis))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "notifications")
+            handleFirestoreError(e, OperationType.CREATE, COL_NOTIFICATIONS)
         }
     }
 
@@ -859,22 +646,39 @@ class SeagullRepository(
         actorRole: String
     ) {
         try {
-            db.collection("audit_logs").document().set(
-                mapOf(
-                    "action" to action.take(60),
-                    "entityType" to entityType.take(60),
-                    "entityId" to entityId.take(128),
-                    "summary" to summary.take(500),
-                    "actorUid" to actorUid,
-                    "actorName" to actorName.take(120),
-                    "actorRole" to actorRole.take(40),
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val nowMillis = System.currentTimeMillis()
+            val id = newId()
+            val log = AuditLog(
+                id = id,
+                action = action.take(60),
+                entityType = entityType.take(60),
+                entityId = entityId.take(128),
+                summary = summary.take(500),
+                actorUid = actorUid,
+                actorName = actorName.take(120),
+                actorRole = actorRole.take(40),
+                createdAt = AppTimestamp(nowMillis / 1000L, 0)
+            )
+            dao.upsert(RecordEntity(COL_AUDIT_LOGS, id, LocalJsonCodec.encodeAuditLog(log), nowMillis, nowMillis))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "audit_logs")
+            handleFirestoreError(e, OperationType.CREATE, COL_AUDIT_LOGS)
         }
+    }
+
+    companion object {
+        const val COL_COMPANY_CONFIG = "company_config"
+        const val COL_STAFF = "staff"
+        const val COL_CUSTOMERS = "customers"
+        const val COL_ENQUIRIES = "enquiries"
+        const val COL_DRAFTS = "agreement_drafts"
+        const val COL_AGREEMENTS = "agreements"
+        const val COL_ATTENDANCE = "attendance"
+        const val COL_VISITS = "marketing_visits"
+        const val COL_PAYMENTS = "payments"
+        const val COL_NOTIFICATIONS = "notifications"
+        const val COL_AUDIT_LOGS = "audit_logs"
+        const val COL_BACKUPS = "backups"
     }
 }
