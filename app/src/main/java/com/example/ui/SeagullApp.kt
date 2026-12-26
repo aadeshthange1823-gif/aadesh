@@ -103,7 +103,14 @@ import com.example.ui.screens.UnauthorizedScreen
 import com.example.ui.theme.GoldBright
 import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.PureWhite
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.style.TextAlign
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -111,16 +118,31 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun SeagullAppRoot() {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth -> currentUser = auth.currentUser }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    val context = LocalContext.current
+    val firebaseReady = remember(context) {
+        try {
+            FirebaseApp.getApps(context).isNotEmpty() || FirebaseApp.initializeApp(context) != null
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    if (!firebaseReady) {
+        FirebaseConfigMissingScreen()
+        return
+    }
+
+    val auth = remember { Firebase.auth }
+    var currentUser by remember { mutableStateOf(auth.currentUser) }
+    androidx.compose.runtime.DisposableEffect(auth) {
+        val listener = FirebaseAuth.AuthStateListener { a -> currentUser = a.currentUser }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
     }
 
     val user = currentUser
     if (user == null) {
-        LoginScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
+        LoginScreen(onAuthSuccess = { currentUser = auth.currentUser })
     } else {
         androidx.compose.runtime.key(user.uid) {
             val vm: MainViewModel = viewModel(
@@ -142,6 +164,50 @@ fun SeagullAppRoot() {
                 }
             )
             AuthenticatedAppShell(vm = vm)
+        }
+    }
+}
+
+@Composable
+private fun FirebaseConfigMissingScreen() {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = NavyDeep
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = PureWhite)
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CompanyLogoBadge(size = 72.dp)
+                    Text(
+                        text = "SEAGULL FINANCE",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = NavyDeep,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Firebase Config Missing (google-services.json)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = NavyDeep,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "This APK was built without app/google-services.json. Add your project's google-services.json into the app/ folder on GitHub and rebuild to enable Google Sign-In and cloud database sync.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
         }
     }
 }
