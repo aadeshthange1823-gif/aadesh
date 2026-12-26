@@ -20,7 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Print
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Share
@@ -120,6 +120,20 @@ fun AgreementsScreen(
         AgreementPreviewDialog(
             record = rec,
             onDismiss = { previewRecord = null },
+            onDownloadPdf = {
+                val safeNum = rec.agreementNumber.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val fileName = "agreement_$safeNum.pdf"
+                ExportUtils.generateTextPdf(
+                    context = context,
+                    fileName = fileName,
+                    documentTitle = "Agreement • ${rec.agreementNumber} • ${rec.customerName}",
+                    bodyContent = rec.renderedContent
+                ).onSuccess { file ->
+                    ExportUtils.saveFileToDownloads(context, file, fileName, "application/pdf")
+                        .onSuccess { msg -> onMessage(msg) }
+                        .onFailure { onMessage("Download failed: ${it.localizedMessage}") }
+                }.onFailure { onMessage("PDF failed: ${it.localizedMessage}") }
+            },
             onExportPdf = {
                 ExportUtils.generateTextPdf(
                     context = context,
@@ -332,6 +346,7 @@ fun AgreementsScreen(
 private fun AgreementPreviewDialog(
     record: AgreementRecord,
     onDismiss: () -> Unit,
+    onDownloadPdf: () -> Unit,
     onExportPdf: () -> Unit,
     onPrint: () -> Unit
 ) {
@@ -348,19 +363,27 @@ private fun AgreementPreviewDialog(
                 ) {
                     Text(record.renderedContent, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
                 }
+                Button(
+                    onClick = onDownloadPdf,
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("agreement_download_pdf_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary)
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Download PDF")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
+                    OutlinedButton(
                         onClick = onExportPdf,
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary)
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("agreement_share_pdf_button")
                     ) {
-                        Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("PDF")
+                        Text("Share")
                     }
                     OutlinedButton(
                         onClick = onPrint,
-                        modifier = Modifier.weight(1f).height(48.dp)
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("agreement_print_button")
                     ) {
                         Icon(Icons.Outlined.Print, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))

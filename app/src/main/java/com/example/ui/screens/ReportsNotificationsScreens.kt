@@ -20,9 +20,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.NotificationsActive
-import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.TableChart
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -34,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.AgreementRecord
@@ -70,20 +74,37 @@ fun ReportsScreen(
     val todayKey = DateFormatUtils.todayKey()
     val monthKey = DateFormatUtils.currentMonthKey()
 
+    fun downloadPdf(fileName: String, title: String, content: String) {
+        ExportUtils.generateTextPdf(context, fileName, title, content)
+            .onSuccess { file ->
+                ExportUtils.saveFileToDownloads(context, file, fileName, "application/pdf")
+                    .onSuccess { msg -> onMessage(msg) }
+                    .onFailure { onMessage("Download failed: ${it.localizedMessage}") }
+            }
+            .onFailure { onMessage("PDF failed: ${it.localizedMessage}") }
+    }
+
     data class ReportDef(
+        val id: String,
         val title: String,
         val subtitle: String,
         val countText: String,
-        val onPdf: () -> Unit,
+        val onDownloadPdf: () -> Unit,
+        val onSharePdf: () -> Unit,
         val onCsv: () -> Unit
     )
 
     val reportDefs = listOf(
         ReportDef(
+            id = "customers",
             title = "Customer Report (Daily & Monthly)",
             subtitle = "All registered customers by finance category",
             countText = "${customers.size} customers",
-            onPdf = {
+            onDownloadPdf = {
+                val txt = customers.joinToString("\n") { "${it.fullName} | ${it.mobile} | ${it.category.label} | ${it.vehicleNumber.ifBlank { "-" }} | ${it.address}" }
+                downloadPdf("customers_$todayKey.pdf", "Customer Report", txt.ifBlank { "No customer records." })
+            },
+            onSharePdf = {
                 val txt = customers.joinToString("\n") { "${it.fullName} | ${it.mobile} | ${it.category.label} | ${it.vehicleNumber.ifBlank { "-" }} | ${it.address}" }
                 ExportUtils.generateTextPdf(context, "customers_$todayKey.pdf", "Customer Report", txt.ifBlank { "No customer records." })
                     .onSuccess { ExportUtils.shareFile(context, it, "application/pdf", "Customer Report") }
@@ -97,10 +118,15 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "attendance",
             title = "Employee-wise Attendance Report",
             subtitle = "Present days, IN/OUT times, late flags & duration",
             countText = "${attendance.count { it.dateKey.startsWith(monthKey) }} entries ($monthKey)",
-            onPdf = {
+            onDownloadPdf = {
+                val txt = attendance.joinToString("\n") { "${it.dateKey} | ${it.employeeName} | IN ${it.inTimeLabel} | OUT ${it.outTimeLabel.ifBlank { "-" }} | ${it.status} | ${DateFormatUtils.formatDuration(it.workingDurationMinutes)}" }
+                downloadPdf("attendance_$monthKey.pdf", "Attendance Report • $monthKey", txt.ifBlank { "No attendance records." })
+            },
+            onSharePdf = {
                 val txt = attendance.joinToString("\n") { "${it.dateKey} | ${it.employeeName} | IN ${it.inTimeLabel} | OUT ${it.outTimeLabel.ifBlank { "-" }} | ${it.status} | ${DateFormatUtils.formatDuration(it.workingDurationMinutes)}" }
                 ExportUtils.generateTextPdf(context, "attendance_$monthKey.pdf", "Attendance Report • $monthKey", txt.ifBlank { "No attendance records." })
                     .onSuccess { ExportUtils.shareFile(context, it, "application/pdf", "Attendance Report") }
@@ -114,10 +140,22 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "marketing_emp",
             title = "Employee-wise Marketing Visits",
             subtitle = "Visit counts and shop logs per field executive",
             countText = "${visits.size} visits",
-            onPdf = {
+            onDownloadPdf = {
+                val grouped = visits.groupBy { it.employeeName }
+                val txt = buildString {
+                    grouped.forEach { (emp, list) ->
+                        appendLine("== $emp (${list.size} visits) ==")
+                        list.forEach { appendLine("  ${it.visitDate} ${it.visitTimeLabel} | ${it.shopName} | ${it.area} | ${it.purpose}") }
+                        appendLine()
+                    }
+                }
+                downloadPdf("marketing_emp_$monthKey.pdf", "Employee Marketing Report", txt.ifBlank { "No marketing visits." })
+            },
+            onSharePdf = {
                 val grouped = visits.groupBy { it.employeeName }
                 val txt = buildString {
                     grouped.forEach { (emp, list) ->
@@ -138,10 +176,18 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "marketing_area",
             title = "Area-wise Marketing Report",
             subtitle = "Shop coverage grouped by locality",
             countText = "${visits.map { it.area }.distinct().size} areas",
-            onPdf = {
+            onDownloadPdf = {
+                val grouped = visits.groupBy { it.area }
+                val txt = grouped.entries.joinToString("\n\n") { (area, list) ->
+                    "AREA: $area (${list.size} visits)\n" + list.joinToString("\n") { "  • ${it.shopName} (${it.employeeName}) - ${it.visitDate}" }
+                }
+                downloadPdf("marketing_area_$monthKey.pdf", "Area-wise Marketing Report", txt.ifBlank { "No area data." })
+            },
+            onSharePdf = {
                 val grouped = visits.groupBy { it.area }
                 val txt = grouped.entries.joinToString("\n\n") { (area, list) ->
                     "AREA: $area (${list.size} visits)\n" + list.joinToString("\n") { "  • ${it.shopName} (${it.employeeName}) - ${it.visitDate}" }
@@ -158,10 +204,18 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "shop_history",
             title = "Shop-wise Visit History",
             subtitle = "Repeat visit log grouped by shop/business name",
             countText = "${visits.map { it.shopName.lowercase() }.distinct().size} shops",
-            onPdf = {
+            onDownloadPdf = {
+                val grouped = visits.groupBy { it.shopName }
+                val txt = grouped.entries.joinToString("\n\n") { (shop, list) ->
+                    "SHOP: $shop (${list.size} visits)\n" + list.joinToString("\n") { "  ${it.visitDate} | ${it.employeeName} | ${it.discussionNotes.ifBlank { it.purpose }}" }
+                }
+                downloadPdf("shop_history_$monthKey.pdf", "Shop-wise Visit History", txt.ifBlank { "No shop history." })
+            },
+            onSharePdf = {
                 val grouped = visits.groupBy { it.shopName }
                 val txt = grouped.entries.joinToString("\n\n") { (shop, list) ->
                     "SHOP: $shop (${list.size} visits)\n" + list.joinToString("\n") { "  ${it.visitDate} | ${it.employeeName} | ${it.discussionNotes.ifBlank { it.purpose }}" }
@@ -178,10 +232,24 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "followups",
             title = "Follow-up Pending Report",
             subtitle = "Combined enquiries and marketing visit follow-ups",
             countText = "${enquiries.count { it.enquiryStatus == EnquiryStatus.FOLLOW_UP } + visits.count { it.followUpRequired }} pending",
-            onPdf = {
+            onDownloadPdf = {
+                val txt = buildString {
+                    appendLine("ENQUIRY FOLLOW-UPS")
+                    enquiries.filter { it.enquiryStatus == EnquiryStatus.FOLLOW_UP || it.followUpDate.isNotBlank() }.forEach {
+                        appendLine("${it.customerName} | ${it.mobile} | ${it.followUpDate} | ${it.status}")
+                    }
+                    appendLine("\nMARKETING VISIT FOLLOW-UPS")
+                    visits.filter { it.followUpRequired }.forEach {
+                        appendLine("${it.shopName} | ${it.area} | ${it.followUpDate} | ${it.employeeName}")
+                    }
+                }
+                downloadPdf("followups_$todayKey.pdf", "Pending Follow-up Report", txt.ifBlank { "No pending follow-ups." })
+            },
+            onSharePdf = {
                 val txt = buildString {
                     appendLine("ENQUIRY FOLLOW-UPS")
                     enquiries.filter { it.enquiryStatus == EnquiryStatus.FOLLOW_UP || it.followUpDate.isNotBlank() }.forEach {
@@ -210,10 +278,19 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "payments",
             title = "Payment Collection Report",
             subtitle = "Verified & pending direct payment receipts",
             countText = DateFormatUtils.formatInr(payments.sumOf { it.amountReceived }),
-            onPdf = {
+            onDownloadPdf = {
+                val txt = buildString {
+                    appendLine("TOTAL ENTRIES: ${payments.size}")
+                    appendLine("TOTAL AMOUNT : ${DateFormatUtils.formatInr(payments.sumOf { it.amountReceived })}\n")
+                    payments.forEach { appendLine("${it.receiptNumber} | ${it.paymentDate} | ${it.customerName} | ${DateFormatUtils.formatInr(it.amountReceived)} | ${it.mode.label} | ${it.status.label}") }
+                }
+                downloadPdf("payments_$monthKey.pdf", "Payment Collection Report", txt)
+            },
+            onSharePdf = {
                 val txt = buildString {
                     appendLine("TOTAL ENTRIES: ${payments.size}")
                     appendLine("TOTAL AMOUNT : ${DateFormatUtils.formatInr(payments.sumOf { it.amountReceived })}\n")
@@ -231,10 +308,15 @@ fun ReportsScreen(
             }
         ),
         ReportDef(
+            id = "agreements",
             title = "Agreement Report",
             subtitle = "All generated security agreements",
             countText = "${agreements.size} agreements",
-            onPdf = {
+            onDownloadPdf = {
+                val txt = agreements.joinToString("\n") { "${it.agreementNumber} | ${it.agreementDate} | ${it.customerName} | ${it.mobile} | ${it.category.label} | ${it.vehicleNumber.ifBlank { "-" }}" }
+                downloadPdf("agreements_$monthKey.pdf", "Agreement Report", txt.ifBlank { "No agreements generated." })
+            },
+            onSharePdf = {
                 val txt = agreements.joinToString("\n") { "${it.agreementNumber} | ${it.agreementDate} | ${it.customerName} | ${it.mobile} | ${it.category.label} | ${it.vehicleNumber.ifBlank { "-" }}" }
                 ExportUtils.generateTextPdf(context, "agreements_$monthKey.pdf", "Agreement Report", txt.ifBlank { "No agreements generated." })
                     .onSuccess { ExportUtils.shareFile(context, it, "application/pdf", "Agreement Report") }
@@ -256,7 +338,7 @@ fun ReportsScreen(
         item { Spacer(Modifier.height(4.dp)) }
         item {
             Text(AppLabels.reports(lang), style = MaterialTheme.typography.headlineMedium, color = NavyDeep)
-            Text("Export clean PDF and Excel-compatible CSV files (Marathi + English UTF-8).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Download PDF directly to Downloads/SeagullFinance, share PDF, or export Excel CSV (UTF-8).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         items(reportDefs) { def ->
             Card(
@@ -275,13 +357,22 @@ fun ReportsScreen(
                         }
                         StatusPill(text = def.countText)
                     }
+                    Button(
+                        onClick = def.onDownloadPdf,
+                        colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("report_download_pdf_${def.id}")
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Download PDF")
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = def.onPdf, modifier = Modifier.weight(1f).height(48.dp)) {
-                            Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        OutlinedButton(onClick = def.onSharePdf, modifier = Modifier.weight(1f).height(48.dp).testTag("report_share_pdf_${def.id}")) {
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("PDF")
+                            Text("Share PDF")
                         }
-                        OutlinedButton(onClick = def.onCsv, modifier = Modifier.weight(1f).height(48.dp)) {
+                        OutlinedButton(onClick = def.onCsv, modifier = Modifier.weight(1f).height(48.dp).testTag("report_excel_${def.id}")) {
                             Icon(Icons.Outlined.TableChart, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Excel")

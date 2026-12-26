@@ -1,19 +1,23 @@
 package com.example.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.print.PageRange
 import android.print.PrintAttributes
 import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
+import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
@@ -186,6 +190,50 @@ object ExportUtils {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, title))
+    }
+
+    /**
+     * Saves a generated file directly into Downloads/SeagullFinance using MediaStore (no storage
+     * permission required on Android 10+). On Android 7-9, opens the system Share/Save sheet.
+     */
+    fun saveFileToDownloads(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String = "application/pdf"
+    ): Result<String> {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val safeName = displayName.ifBlank { sourceFile.name }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SeagullFinance")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return Result.failure(IllegalStateException("Could not create file in Downloads"))
+                try {
+                    resolver.openOutputStream(uri)?.use { output ->
+                        sourceFile.inputStream().use { input -> input.copyTo(output) }
+                    } ?: throw IllegalStateException("Could not open Downloads output stream")
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    throw e
+                }
+                Result.success("Saved to Downloads/SeagullFinance/$safeName")
+            } else {
+                shareFile(context, sourceFile, mimeType, displayName)
+                Result.success("Opened share sheet to save $displayName")
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     fun printPdfFile(context: Context, file: File, jobName: String) {

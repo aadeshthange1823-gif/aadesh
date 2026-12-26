@@ -22,9 +22,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CurrencyRupee
-import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Print
 import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -124,6 +125,17 @@ fun PaymentsScreen(
             payment = rec,
             isAdmin = isAdmin,
             onVerify = { st -> onVerifyPayment(rec, st); viewingReceipt = null },
+            onDownloadPdf = {
+                val safeNum = rec.receiptNumber.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val fileName = "receipt_$safeNum.pdf"
+                ExportUtils.generateReceiptPdf(context, rec)
+                    .onSuccess { file ->
+                        ExportUtils.saveFileToDownloads(context, file, fileName, "application/pdf")
+                            .onSuccess { msg -> onMessage(msg) }
+                            .onFailure { onMessage("Download failed: ${it.localizedMessage}") }
+                    }
+                    .onFailure { onMessage("PDF failed: ${it.localizedMessage}") }
+            },
             onPdf = {
                 ExportUtils.generateReceiptPdf(context, rec)
                     .onSuccess { ExportUtils.shareFile(context, it, "application/pdf", "Receipt ${rec.receiptNumber}") }
@@ -285,6 +297,7 @@ private fun ReceiptPreviewDialog(
     payment: PaymentRecord,
     isAdmin: Boolean,
     onVerify: (VerificationStatus) -> Unit,
+    onDownloadPdf: () -> Unit,
     onPdf: () -> Unit,
     onPrint: () -> Unit,
     onDismiss: () -> Unit
@@ -323,13 +336,22 @@ private fun ReceiptPreviewDialog(
                     }
                 }
                 HorizontalDivider()
+                Button(
+                    onClick = onDownloadPdf,
+                    colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("receipt_download_pdf_button")
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Download PDF")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onPdf, colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary), modifier = Modifier.weight(1f).height(48.dp)) {
-                        Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                    OutlinedButton(onClick = onPdf, modifier = Modifier.weight(1f).height(48.dp).testTag("receipt_share_pdf_button")) {
+                        Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("PDF")
+                        Text("Share")
                     }
-                    OutlinedButton(onClick = onPrint, modifier = Modifier.weight(1f).height(48.dp)) {
+                    OutlinedButton(onClick = onPrint, modifier = Modifier.weight(1f).height(48.dp).testTag("receipt_print_button")) {
                         Icon(Icons.Outlined.Print, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Print")
